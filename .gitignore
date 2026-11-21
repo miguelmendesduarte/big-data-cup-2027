@@ -212,5 +212,9 @@ __marimo__/
 data/raw/*
 !data/raw/.gitkeep
 
+# Scratch notebook
+notebooks/test.ipynb
+
 # Claude Code working notes
 CLAUDE.md
+docs/plan.md
