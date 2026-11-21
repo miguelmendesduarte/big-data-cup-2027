@@ -34,6 +34,44 @@ class Settings(BaseSettings):
         default=_PROJECT_ROOT, description="Project root directory."
     )
 
+    # Events
+    events_release_speed_fts: float = Field(
+        default=50.0,
+        gt=0,
+        description="Puck speed (ft/s) above which the puck is shot, not passed.",
+    )
+    events_release_margin_ft: float = Field(
+        default=1.0,
+        ge=0,
+        description="Release must be at least this far (ft) in front of the goalie's "
+        "hips, so a bounce off the goalie is not taken as the shot.",
+    )
+    events_contact_turn_deg: float = Field(
+        default=20.0,
+        gt=0,
+        lt=180,
+        description="Change in puck direction (degrees) that counts as contact.",
+    )
+    events_contact_near_ft: float = Field(
+        default=4.0,
+        gt=0,
+        description="A direction change counts as contact only within this distance "
+        "(ft) of a goalie joint.",
+    )
+
+    # Cleaning
+    cleaning_arrival_margin_s: float = Field(
+        default=0.25,
+        ge=0,
+        description="Seconds kept after the puck reaches the goalie; the rest is cut.",
+    )
+    cleaning_glitch_reach_ft: float = Field(
+        default=5.0,
+        gt=0,
+        description="A joint farther than this (ft) from the body centre is a "
+        "tracking glitch and is set to NaN.",
+    )
+
     # Visualization
     viz_playback_step: int = Field(
         default=3,
