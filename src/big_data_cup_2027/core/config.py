@@ -86,6 +86,14 @@ class Settings(BaseSettings):
         "edge counts as partly covered.",
     )
 
+    # Readiness
+    readiness_window_s: float = Field(
+        default=0.3,
+        gt=0,
+        description="Seconds before release over which the goalie's hip stability "
+        "is measured; kept short so the slide during the pass is not counted.",
+    )
+
     # Visualization
     viz_playback_step: int = Field(
         default=3,
