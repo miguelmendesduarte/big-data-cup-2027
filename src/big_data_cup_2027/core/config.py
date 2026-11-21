@@ -34,6 +34,14 @@ class Settings(BaseSettings):
         default=_PROJECT_ROOT, description="Project root directory."
     )
 
+    # Visualization
+    viz_playback_step: int = Field(
+        default=3,
+        ge=1,
+        description="Animate every n-th frame, each held n times longer, so 3D "
+        "playback keeps real time; raise it if playback still lags.",
+    )
+
     @property
     def data_path(self) -> Path:
         """Data directory, relative to the project root."""
