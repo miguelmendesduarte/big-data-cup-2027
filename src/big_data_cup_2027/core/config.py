@@ -78,6 +78,14 @@ class Settings(BaseSettings):
         "tracking glitch and is set to NaN.",
     )
 
+    # Coverage
+    coverage_sigma_ft: float = Field(
+        default=0.15,
+        gt=0,
+        description="Joint tracking error (ft); blurs body edges so a net cell at an "
+        "edge counts as partly covered.",
+    )
+
     # Visualization
     viz_playback_step: int = Field(
         default=3,
