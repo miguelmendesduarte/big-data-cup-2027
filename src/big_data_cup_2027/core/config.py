@@ -46,6 +46,12 @@ class Settings(BaseSettings):
         description="Release must be at least this far (ft) in front of the goalie's "
         "hips, so a bounce off the goalie is not taken as the shot.",
     )
+    events_release_reliable_ft: float = Field(
+        default=7.0,
+        gt=0,
+        description="A hidden release is estimated reliably only if the puck reappears "
+        "within this distance (ft) of where it was last seen.",
+    )
     events_contact_turn_deg: float = Field(
         default=20.0,
         gt=0,

@@ -13,8 +13,10 @@ GOAL_LINE_X_FT = 89.0
 NET_HALF_WIDTH_FT = 3.0
 NET_HEIGHT_FT = 4.0
 _GRAVITY_FTS2 = 32.174
+_EDGE_FRAMES = 6  # 0.1 s each side of a tracking gap for robust speeds
 
 ArrivalCause = Literal["turn", "hide", "plane"]
+ReleaseKind = Literal["observed", "estimated", "unreliable"]
 _Array = npt.NDArray[np.float64]
 
 
@@ -24,9 +26,10 @@ class ShotEvents(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     release_s: float = Field(description="Time the puck started speeding up.")
-    release_observed: bool = Field(
-        description="False if the puck was hidden while speeding up, so release_s "
-        "is late."
+    release: ReleaseKind = Field(
+        description="How release_s was found: seen in the data, estimated across a "
+        "short tracking gap, or estimated across a long one (too uncertain for "
+        "reaction time)."
     )
     arrival_s: float = Field(description="Time the puck reached the goalie.")
     arrival_by: ArrivalCause = Field(
@@ -58,7 +61,9 @@ def detect_events(shot: Shot, settings: Settings) -> ShotEvents:
     Our own definitions, since the data has no event markers:
 
     - Release: first frame faster than a pass, heading to the net, in front of the
-      goalie; then back to where the speed-up began.
+      goalie; then back to where the speed-up began. If the puck was hidden during
+      the speed-up, release is estimated from the distance between the last
+      sighting and the reappearance, at the average of the speeds either side.
     - Arrival: first frame after that where the puck turns sharply near the goalie,
       disappears, or passes the goalie's hips.
     - Crossing: the last pre-contact puck state, extended to the goal line with
@@ -88,6 +93,13 @@ def detect_events(shot: Shot, settings: Settings) -> ShotEvents:
     if fast is None:
         raise ValueError(f"{name}: no release found")
     start, observed = _ramp_start(speed, fast)
+    kind: ReleaseKind
+    if observed:
+        release_s, kind = float(shot.time_s[start]), "observed"
+    else:
+        release_s, bridged_ft = _hidden_release(shot.time_s, shot.puck, speed, start)
+        reliable = bridged_ft <= settings.events_release_reliable_ft
+        kind = "estimated" if reliable else "unreliable"
 
     found = _arrival(
         shot.puck,
@@ -112,8 +124,8 @@ def detect_events(shot: Shot, settings: Settings) -> ShotEvents:
         raise ValueError(f"{name}: puck not moving toward the net before arrival")
 
     return ShotEvents(
-        release_s=float(shot.time_s[start]),
-        release_observed=observed,
+        release_s=release_s,
+        release=kind,
         arrival_s=float(shot.time_s[arrival]),
         arrival_by=cause,
         arrival_gap_ft=float(gap),
@@ -138,6 +150,38 @@ def _ramp_start(speed: _Array, frame: int) -> tuple[int, bool]:
         start -= 1
     observed = start > 0 and not np.isnan(speed[start - 1])
     return start, observed
+
+
+def _hidden_release(
+    time_s: _Array, puck: _Array, speed: _Array, start: int
+) -> tuple[float, float]:
+    """Estimate a release hidden in a tracking gap ending just before `start`.
+
+    The shot left from where the puck was last seen and sped up evenly from its
+    speed then to its speed on reappearing: time = distance / average speed.
+
+    Returns:
+        (release time, distance bridged in ft). Never earlier than the last sighting.
+    """
+    visible = ~np.isnan(puck).any(axis=1)
+    back = start
+    while back > 0 and visible[back - 1]:
+        back -= 1  # first frame of the visible run after the gap
+    last = back - 1
+    while last >= 0 and not visible[last]:
+        last -= 1
+    if last < 0:  # hidden since the first frame: nothing to measure from
+        return float(time_s[back]), np.inf
+
+    bridged = float(np.linalg.norm(puck[back] - puck[last]))
+    # Speeds next to a gap are pulled down by the smoothing, so take a few frames:
+    # the pass speed as their median, the shot speed as their peak.
+    before = speed[max(last + 1 - _EDGE_FRAMES, 0) : last + 1]
+    pass_speed = np.nanmedian(before) if np.isfinite(before).any() else 0.0
+    shot_speed = np.nanmax(speed[back : start + _EDGE_FRAMES])
+    mean_speed = (pass_speed + shot_speed) / 2
+    release = float(time_s[back]) - bridged / mean_speed
+    return max(release, float(time_s[last])), bridged
 
 
 def _arrival(
