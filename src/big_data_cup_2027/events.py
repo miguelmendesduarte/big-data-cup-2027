@@ -67,7 +67,7 @@ def detect_events(shot: Shot, settings: Settings) -> ShotEvents:
     - Arrival: first frame after that where the puck turns sharply near the goalie,
       disappears, or passes the goalie's hips.
     - Crossing: the last pre-contact puck state, extended to the goal line with
-      gravity.
+      gravity; it never goes below the ice.
 
     Args:
         shot: Raw shot sequence; only the puck and the goalie's position are used.
@@ -231,4 +231,6 @@ def _goal_line_crossing(
     if vx <= 0:
         return None
     t = (GOAL_LINE_X_FT - x) / vx
-    return float(y + vy * t), float(z + vz * t - 0.5 * _GRAVITY_FTS2 * t**2)
+    # The ice is a floor: a sliding or landing puck crosses at ice level (no bounce).
+    z_line = max(z + vz * t - 0.5 * _GRAVITY_FTS2 * t**2, 0.0)
+    return float(y + vy * t), float(z_line)
