@@ -57,8 +57,9 @@ def clean_shot(shot: Shot, events: ShotEvents, settings: Settings) -> Shot:
     2. Glitches: set a joint to NaN where it is farther than
        `cleaning_glitch_reach_ft` from the body centre (per-frame median of all
        joints).
-    3. Trim the start: begin one frame after the last glitch before release.
-    4. A joint still NaN after that stays NaN, and a warning is logged.
+    3. Ice floor: raise a joint below the ice to z = 0, keeping its x and y.
+    4. Trim the start: begin one frame after the last glitch before release.
+    5. A joint still NaN after that stays NaN, and a warning is logged.
 
     Args:
         shot: Raw shot sequence.
@@ -83,6 +84,9 @@ def clean_shot(shot: Shot, events: ShotEvents, settings: Settings) -> Shot:
     joints = shot.joints[:end].copy()
     glitches = _glitches(joints, settings.cleaning_glitch_reach_ft)
     joints[glitches] = np.nan
+    # The ice is a floor: tracking pushes folded legs below it in the butterfly.
+    below = joints[..., 2] < 0  # NaN compares False, so it stays NaN
+    joints[..., 2][below] = 0.0
 
     # Start after the last glitch before release: a glitch can dip under the reach
     # for a frame, so the first valid frame may still be mid-glitch.
@@ -99,7 +103,8 @@ def clean_shot(shot: Shot, events: ShotEvents, settings: Settings) -> Shot:
     cut_start = f"{start} at the start for a joint glitch, " if start else ""
     logger.debug(
         f"{name}: kept frames {start}-{end - 1} of {len(shot.time_s)} "
-        f"(cut {cut_start}{len(shot.time_s) - end} after arrival)"
+        f"(cut {cut_start}{len(shot.time_s) - end} after arrival), "
+        f"{int(below[start:].sum())} joint positions raised to the ice"
     )
 
     return Shot(
