@@ -52,8 +52,8 @@ def measure_readiness(clean: CleanShot, settings: Settings) -> Readiness:
     """Measure the goalie's readiness at release for one shot.
 
     Everything is taken at the release frame except the hip speeds, which average
-    over the `readiness_window_s` before it. The puck is taken where it was last
-    seen at or before release, since a hidden release left from there.
+    over the `readiness_window_s` before it. The puck is at the release point from
+    the events.
 
     Args:
         clean: Cleaned shot with its events.
@@ -64,8 +64,8 @@ def measure_readiness(clean: CleanShot, settings: Settings) -> Readiness:
         The shot's readiness features.
 
     Raises:
-        ValueError: If the window starts before the first frame, or the puck is
-            never seen up to release.
+        ValueError: If the window starts before the first frame, or the release
+            point is not finite.
     """
     shot, events = clean.shot, clean.events
     name = f"{shot.metadata.participant_id}_{shot.metadata.shot_number}"
@@ -75,10 +75,7 @@ def measure_readiness(clean: CleanShot, settings: Settings) -> Readiness:
     release = int(np.searchsorted(shot.time_s, events.release_s))
     first = int(np.searchsorted(shot.time_s, start_s))
 
-    seen = np.flatnonzero(np.isfinite(shot.puck[: release + 1]).all(axis=1))
-    if not seen.size:
-        raise ValueError(f"{name}: puck never seen up to release")
-    puck = shot.puck[seen[-1]]
+    puck = np.array(events.release_xyz)
     toward = puck[:2] - _NET_CENTRE
     unit = toward / np.linalg.norm(toward)
 

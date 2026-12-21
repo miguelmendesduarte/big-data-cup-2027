@@ -31,6 +31,14 @@ class ShotEvents(BaseModel):
         "short tracking gap, or estimated across a long one (too uncertain for "
         "reaction time)."
     )
+    release_xyz: tuple[float, float, float] = Field(
+        description="Puck position (ft) at release: tracked if observed, otherwise the "
+        "point on the shot's line nearest the last sighting."
+    )
+    release_offset_ft: float = Field(
+        description="Distance from the last sighting to the shot's line; 0 when "
+        "observed. Large means the puck moved off the line while hidden."
+    )
     arrival_s: float = Field(description="Time the puck reached the goalie.")
     arrival_by: ArrivalCause = Field(
         description="What marked arrival: a sharp turn near the goalie, the puck "
@@ -64,6 +72,9 @@ def detect_events(shot: Shot, settings: Settings) -> ShotEvents:
       goalie; then back to where the speed-up began. If the puck was hidden during
       the speed-up, release is estimated from the distance between the last
       sighting and the reappearance, at the average of the speeds either side.
+    - Release point: the tracked puck at release. If hidden, the shot's line is
+      traced back from where the puck reappears and the point nearest the last
+      sighting is taken; dribbling while hidden only moves the shooter along it.
     - Arrival: first frame after that where the puck turns sharply near the goalie,
       disappears, or passes the goalie's hips.
     - Crossing: the last pre-contact puck state, extended to the goal line with
@@ -96,8 +107,11 @@ def detect_events(shot: Shot, settings: Settings) -> ShotEvents:
     kind: ReleaseKind
     if observed:
         release_s, kind = float(shot.time_s[start]), "observed"
+        point, offset_ft = shot.puck[start], 0.0
     else:
-        release_s, bridged_ft = _hidden_release(shot.time_s, shot.puck, speed, start)
+        release_s, bridged_ft, point, offset_ft = _hidden_release(
+            shot.time_s, shot.puck, speed, start
+        )
         reliable = bridged_ft <= settings.events_release_reliable_ft
         kind = "estimated" if reliable else "unreliable"
 
@@ -126,6 +140,8 @@ def detect_events(shot: Shot, settings: Settings) -> ShotEvents:
     return ShotEvents(
         release_s=release_s,
         release=kind,
+        release_xyz=(float(point[0]), float(point[1]), float(point[2])),
+        release_offset_ft=offset_ft,
         arrival_s=float(shot.time_s[arrival]),
         arrival_by=cause,
         arrival_gap_ft=float(gap),
@@ -154,14 +170,15 @@ def _ramp_start(speed: _Array, frame: int) -> tuple[int, bool]:
 
 def _hidden_release(
     time_s: _Array, puck: _Array, speed: _Array, start: int
-) -> tuple[float, float]:
+) -> tuple[float, float, _Array, float]:
     """Estimate a release hidden in a tracking gap ending just before `start`.
 
     The shot left from where the puck was last seen and sped up evenly from its
     speed then to its speed on reappearing: time = distance / average speed.
 
     Returns:
-        (release time, distance bridged in ft). Never earlier than the last sighting.
+        (release time, distance bridged in ft, release point, its offset in ft; see
+        `_release_point`). The time is never earlier than the last sighting.
     """
     visible = ~np.isnan(puck).any(axis=1)
     back = start
@@ -171,7 +188,7 @@ def _hidden_release(
     while last >= 0 and not visible[last]:
         last -= 1
     if last < 0:  # hidden since the first frame: nothing to measure from
-        return float(time_s[back]), np.inf
+        return float(time_s[back]), np.inf, puck[back], np.inf
 
     bridged = float(np.linalg.norm(puck[back] - puck[last]))
     # Speeds next to a gap are pulled down by the smoothing, so take a few frames:
@@ -181,7 +198,28 @@ def _hidden_release(
     shot_speed = np.nanmax(speed[back : start + _EDGE_FRAMES])
     mean_speed = (pass_speed + shot_speed) / 2
     release = float(time_s[back]) - bridged / mean_speed
-    return max(release, float(time_s[last])), bridged
+    point, offset = _release_point(puck, visible, last, back)
+    return max(release, float(time_s[last])), bridged, point, offset
+
+
+def _release_point(
+    puck: _Array, visible: npt.NDArray[np.bool_], last: int, back: int
+) -> tuple[_Array, float]:
+    """Point on the shot's line nearest the last sighting, and its distance from it.
+
+    The line runs, on the ice, from the first sighting after the gap through the
+    puck up to `_EDGE_FRAMES` later. The height is kept from the last sighting,
+    where the puck sat on the stick.
+    """
+    end = back
+    while end + 1 < len(puck) and visible[end + 1] and end - back < _EDGE_FRAMES:
+        end += 1
+    if end == back:  # one frame after the gap: no line to trace
+        return puck[last], 0.0
+    seen, first = puck[last, :2], puck[back, :2]
+    unit = (puck[end, :2] - first) / np.linalg.norm(puck[end, :2] - first)
+    xy = first + ((seen - first) @ unit) * unit
+    return np.array([xy[0], xy[1], puck[last, 2]]), float(np.linalg.norm(seen - xy))
 
 
 def _arrival(
