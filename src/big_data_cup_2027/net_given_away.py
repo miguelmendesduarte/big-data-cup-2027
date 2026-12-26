@@ -85,10 +85,7 @@ def score_shots(cleaned: list[CleanShot], settings: Settings) -> NetGivenAway:
     open_pct = np.array([
         100 - measure_readiness(c, settings).coverage_pct for c in usable
     ])
-    design = np.column_stack([np.ones(len(usable)), distance, angle, angle**2])
-    coef, *_ = np.linalg.lstsq(design, open_pct, rcond=None)
-    usual = design @ coef
-    r2 = 1 - ((open_pct - usual) ** 2).sum() / ((open_pct - open_pct.mean()) ** 2).sum()
+    coef, usual, r2 = fit_usual(distance, angle, open_pct)
     logger.info(
         f"Scored {len(usable)} shots ({len(cleaned) - len(usable)} unreliable left "
         f"out); shooter position explains {100 * r2:.0f}% of open net"
@@ -110,6 +107,27 @@ def score_shots(cleaned: list[CleanShot], settings: Settings) -> NetGivenAway:
             )
         ],
     )
+
+
+def fit_usual(
+    distance: _Array, angle: _Array, open_pct: _Array
+) -> tuple[_Array, _Array, float]:
+    """Least-squares fit of open net on distance, angle and angle².
+
+    Args:
+        distance: Release point distance from the net centre per shot, in ft.
+        angle: Release point angle per shot, in degrees (0 straight on).
+        open_pct: Open net per shot, 0 to 100.
+
+    Returns:
+        Coefficients (a, b, c, d) of a + b·distance + c·angle + d·angle², the
+        usual open net per shot, and R².
+    """
+    design = np.column_stack([np.ones(len(distance)), distance, angle, angle**2])
+    coef, *_ = np.linalg.lstsq(design, open_pct, rcond=None)
+    usual = design @ coef
+    r2 = 1 - ((open_pct - usual) ** 2).sum() / ((open_pct - open_pct.mean()) ** 2).sum()
+    return coef, usual, float(r2)
 
 
 def _position(release_xyz: tuple[float, float, float]) -> tuple[float, float]:
