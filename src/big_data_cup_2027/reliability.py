@@ -165,62 +165,75 @@ def tracking_noise(
     settings: Settings,
     replays: int = 50,
     sigma_ft: float = 0.15,
+    release_sigma_ft: float = 0.0,
     seed: int = 0,
 ) -> NoiseCheck:
-    """Rescore every usable shot with random joint error added, many times.
+    """Rescore every usable shot with random tracking error added, many times.
 
     Each replay moves every joint at release by independent normal error of
-    `sigma_ft` per axis (the size measured from bone-length variation), keeps it
-    above the ice, recomputes open net from the release point, refits "usual" and
-    rescores. Reliability is 1 - (mean noise variance per shot / mean variance of
-    the noisy scores across shots): the share of the spread a noisy measurement
-    would show that is real. Errors shared by all joints (the whole body tracked
-    off) are not covered.
+    `sigma_ft` per axis (the size measured from bone-length variation) and keeps it
+    above the ice. Estimated release points also move on the ice, by
+    `release_sigma_ft` per axis; observed ones stay. Open net, "usual" and the
+    scores are then recomputed. Reliability is 1 - (mean noise variance per shot /
+    variance of the real scores): the real scores already contain tracking error,
+    so this is the share of their spread that isn't noise. Errors shared by all
+    joints (the whole body tracked off) are not covered.
 
     Args:
         cleaned: Cleaned shots with their events, from `clean_shots`.
         settings: Application settings; uses the coverage tracking error.
         replays: Number of noisy rescorings.
         sigma_ft: Joint tracking error per axis, in ft.
+        release_sigma_ft: Error of estimated release points along x and y, in ft.
         seed: Random seed, so the result is reproducible.
 
     Returns:
         Noise per shot, reliability, and how often labels survive the noise.
     """
     usable = [c for c in cleaned if c.events.release != "unreliable"]
-    pucks = [np.array(c.events.release_xyz) for c in usable]
+    estimated = np.array([c.events.release == "estimated" for c in usable])
+    pucks = np.array([c.events.release_xyz for c in usable])
     poses = [
         c.shot.joints[int(np.searchsorted(c.shot.time_s, c.events.release_s))]
         for c in usable
     ]
-    distance, angle = np.array([_position(c.events.release_xyz) for c in usable]).T
 
-    def scores(noise: list[_Array]) -> _Array:
+    def scores(joint_noise: list[_Array], release_noise: _Array) -> _Array:
+        moved = pucks + release_noise
+        distance, angle = np.array([_position((x, y, z)) for x, y, z in moved]).T
         open_pct = np.array([
             100 - pct_covered(p, _above_ice(j + n), settings)
-            for p, j, n in zip(pucks, poses, noise, strict=True)
+            for p, j, n in zip(moved, poses, joint_noise, strict=True)
         ])
         _, usual, _ = fit_usual(distance, angle, open_pct)
         return open_pct - usual
 
-    rng = np.random.default_rng(seed)
-    real = scores([np.zeros_like(j) for j in poses])
-    noisy = np.array([
-        scores([rng.normal(0.0, sigma_ft, j.shape) for j in poses])
-        for _ in range(replays)
-    ])
+    # Separate streams: the joint noise is the same whatever the release error.
+    joint_rng = np.random.default_rng(seed)
+    release_rng = np.random.default_rng([seed, 1])
+
+    def replay() -> _Array:
+        release_noise = np.zeros_like(pucks)
+        size = (int(estimated.sum()), 2)
+        release_noise[estimated, :2] = release_rng.normal(0.0, release_sigma_ft, size)
+        joint_noise = [joint_rng.normal(0.0, sigma_ft, j.shape) for j in poses]
+        return scores(joint_noise, release_noise)
+
+    real = scores([np.zeros_like(j) for j in poses], np.zeros_like(pucks))
+    noisy = np.array([replay() for _ in range(replays)])
 
     noise_var = noisy.var(axis=0).mean()
     labelled = _label(real) != 0
     same = _label(noisy) == _label(real)
     check = NoiseCheck(
         noise_sd_pts=float(np.sqrt(noise_var)),
-        reliability=float(1 - noise_var / noisy.var(axis=1).mean()),
+        reliability=float(1 - noise_var / real.var()),
         labels_kept_pct=float(100 * same[:, labelled].mean()),
         typical_kept_pct=float(100 * same[:, ~labelled].mean()),
     )
     logger.info(
-        f"Tracking noise {sigma_ft} ft, {replays} replays on {len(usable)} shots: "
+        f"Tracking noise {sigma_ft} ft (estimated releases {release_sigma_ft} ft), "
+        f"{replays} replays on {len(usable)} shots: "
         f"±{check.noise_sd_pts:.1f} pts, reliability {check.reliability:.2f}; "
         f"{labelled.sum()} labelled shots keep their label {check.labels_kept_pct:.0f}% "
         f"of replays, typical shots stay typical {check.typical_kept_pct:.0f}%"
@@ -280,10 +293,8 @@ def leave_one_out(cleaned: list[CleanShot], settings: Settings) -> LeaveOneOut:
     left_out = np.empty_like(normal)
     for i in range(len(open_pct)):
         rest = np.arange(len(open_pct)) != i
-        a, b, c, d = fit_usual(distance[rest], angle[rest], open_pct[rest])[0]
-        left_out[i] = open_pct[i] - (
-            a + b * distance[i] + c * angle[i] + d * angle[i] ** 2
-        )
+        a, b, c = fit_usual(distance[rest], angle[rest], open_pct[rest])[0]
+        left_out[i] = open_pct[i] - (a + b * np.log(distance[i]) + c * angle[i])
 
     change = np.abs(left_out - normal)
     names = [

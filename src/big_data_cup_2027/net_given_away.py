@@ -46,8 +46,8 @@ class NetGivenAway(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    coefficients: tuple[float, float, float, float] = Field(
-        description="usual = a + b·distance + c·angle + d·angle², as (a, b, c, d)."
+    coefficients: tuple[float, float, float] = Field(
+        description="usual = a + b·ln(distance) + c·angle, as (a, b, c)."
     )
     r_squared: float = Field(
         description="Share of open net explained by shooter position, 0 to 1."
@@ -60,11 +60,9 @@ class NetGivenAway(BaseModel):
 def score_shots(cleaned: list[CleanShot], settings: Settings) -> NetGivenAway:
     """Score every usable shot by how much more net it left open than usual.
 
-    "Usual" is a least-squares fit of open net on shooter distance, angle and
-    angle² across the usable shots: this goalie's own usual from that spot. The
-    angle² term lets open net stay flat in front of the net and drop at sharp
-    angles. Shots with an `unreliable` release are left out: the pose at release
-    is unknown.
+    "Usual" is a least-squares fit of open net on log distance and angle
+    across the usable shots: this goalie's own usual from that spot. Shots with an
+    `unreliable` release are left out: the pose at release is unknown.
 
     Args:
         cleaned: Cleaned shots with their events, from `clean_shots`.
@@ -78,8 +76,8 @@ def score_shots(cleaned: list[CleanShot], settings: Settings) -> NetGivenAway:
         ValueError: If no more usable shots than fitted coefficients remain.
     """
     usable = [c for c in cleaned if c.events.release != "unreliable"]
-    if len(usable) <= 4:
-        raise ValueError(f"only {len(usable)} usable shots: too few to fit 4 terms")
+    if len(usable) <= 3:
+        raise ValueError(f"only {len(usable)} usable shots: too few to fit 3 terms")
 
     distance, angle = np.array([_position(c.events.release_xyz) for c in usable]).T
     open_pct = np.array([
@@ -92,7 +90,7 @@ def score_shots(cleaned: list[CleanShot], settings: Settings) -> NetGivenAway:
     )
 
     return NetGivenAway(
-        coefficients=(float(coef[0]), float(coef[1]), float(coef[2]), float(coef[3])),
+        coefficients=(float(coef[0]), float(coef[1]), float(coef[2])),
         r_squared=float(r2),
         shots=[
             ShotScore(
@@ -112,7 +110,10 @@ def score_shots(cleaned: list[CleanShot], settings: Settings) -> NetGivenAway:
 def fit_usual(
     distance: _Array, angle: _Array, open_pct: _Array
 ) -> tuple[_Array, _Array, float]:
-    """Least-squares fit of open net on distance, angle and angle².
+    """Least-squares fit of open net on log distance and angle.
+
+    A foot matters more close in than far out, so distance enters as its log: a
+    straight line scores the shortest and longest shots too low.
 
     Args:
         distance: Release point distance from the net centre per shot, in ft.
@@ -120,10 +121,10 @@ def fit_usual(
         open_pct: Open net per shot, 0 to 100.
 
     Returns:
-        Coefficients (a, b, c, d) of a + b·distance + c·angle + d·angle², the
-        usual open net per shot, and R².
+        Coefficients (a, b, c) of a + b·ln(distance) + c·angle, the usual open net
+        per shot, and R².
     """
-    design = np.column_stack([np.ones(len(distance)), distance, angle, angle**2])
+    design = np.column_stack([np.ones(len(distance)), np.log(distance), angle])
     coef, *_ = np.linalg.lstsq(design, open_pct, rcond=None)
     usual = design @ coef
     r2 = 1 - ((open_pct - usual) ** 2).sum() / ((open_pct - open_pct.mean()) ** 2).sum()
