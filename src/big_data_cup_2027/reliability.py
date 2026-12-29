@@ -172,10 +172,10 @@ def tracking_noise(
     Each replay moves every joint at release by independent normal error of
     `sigma_ft` per axis (the size measured from bone-length variation), keeps it
     above the ice, recomputes open net from the release point, refits "usual" and
-    rescores. Reliability is 1 - (mean noise variance per shot / mean variance of
-    the noisy scores across shots): the share of the spread a noisy measurement
-    would show that is real. Errors shared by all joints (the whole body tracked
-    off) are not covered.
+    rescores. Reliability is 1 - (mean noise variance per shot / variance of the
+    real scores): the real scores already contain tracking error, so this is the
+    share of their spread that isn't noise. Errors shared by all joints (the whole
+    body tracked off) are not covered.
 
     Args:
         cleaned: Cleaned shots with their events, from `clean_shots`.
@@ -215,7 +215,7 @@ def tracking_noise(
     same = _label(noisy) == _label(real)
     check = NoiseCheck(
         noise_sd_pts=float(np.sqrt(noise_var)),
-        reliability=float(1 - noise_var / noisy.var(axis=1).mean()),
+        reliability=float(1 - noise_var / real.var()),
         labels_kept_pct=float(100 * same[:, labelled].mean()),
         typical_kept_pct=float(100 * same[:, ~labelled].mean()),
     )
