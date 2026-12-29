@@ -44,9 +44,12 @@ class NoiseCheck(BaseModel):
     reliability: float = Field(
         description="Share of the spread in scores that is not tracking noise, 0 to 1."
     )
-    sign_kept_pct: float = Field(
-        description="For scores of ±4 points or more, how often a replay keeps "
-        "the sign, 0 to 100."
+    labels_kept_pct: float = Field(
+        description="For shots labelled gave away net or tight, how often a replay "
+        "gives the same label, 0 to 100."
+    )
+    typical_kept_pct: float = Field(
+        description="For typical shots, how often a replay keeps them typical, 0 to 100."
     )
 
 
@@ -62,6 +65,30 @@ class FitComparison(BaseModel):
     max_change_pts: float = Field(
         description="Largest change in one shot's score between the fits, in points."
     )
+
+
+class LeaveOneOut(FitComparison):
+    """Normal against left-out scores, plus how well "usual" predicts unseen shots."""
+
+    r_squared: float = Field(
+        description="Share of open net explained by position, each shot predicted "
+        "by a fit that never saw it (the in-sample R² is in `NetGivenAway`)."
+    )
+
+
+class PoseShift(BaseModel):
+    """How far scores move when the pose is taken a few frames before release."""
+
+    model_config = ConfigDict(frozen=True)
+
+    frames: int = Field(description="Frames before release the pose was taken.")
+    r: float = Field(description="Correlation with the normal scores; 1 is identical.")
+    median_change_pts: float = Field(description="Median change in a shot's score.")
+    max_change_pts: float = Field(description="Largest change in a shot's score.")
+    labelled: int = Field(
+        description="Shots labelled gave away net or tight with the normal pose."
+    )
+    labels_kept: int = Field(description="How many of those keep their label.")
 
 
 class FatigueCheck(BaseModel):
@@ -158,7 +185,7 @@ def tracking_noise(
         seed: Random seed, so the result is reproducible.
 
     Returns:
-        Noise per shot, reliability, and how often clear scores keep their sign.
+        Noise per shot, reliability, and how often labels survive the noise.
     """
     usable = [c for c in cleaned if c.events.release != "unreliable"]
     pucks = [np.array(c.events.release_xyz) for c in usable]
@@ -184,17 +211,19 @@ def tracking_noise(
     ])
 
     noise_var = noisy.var(axis=0).mean()
-    clear = np.abs(real) >= _CLEAR_SCORE_PTS
-    kept = np.sign(noisy[:, clear]) == np.sign(real[clear])
+    labelled = _label(real) != 0
+    same = _label(noisy) == _label(real)
     check = NoiseCheck(
         noise_sd_pts=float(np.sqrt(noise_var)),
         reliability=float(1 - noise_var / noisy.var(axis=1).mean()),
-        sign_kept_pct=float(100 * kept.mean()),
+        labels_kept_pct=float(100 * same[:, labelled].mean()),
+        typical_kept_pct=float(100 * same[:, ~labelled].mean()),
     )
     logger.info(
         f"Tracking noise {sigma_ft} ft, {replays} replays on {len(usable)} shots: "
-        f"±{check.noise_sd_pts:.1f} pts, reliability {check.reliability:.2f}, "
-        f"{check.sign_kept_pct:.0f}% of {clear.sum()} clear scores keep their sign"
+        f"±{check.noise_sd_pts:.1f} pts, reliability {check.reliability:.2f}; "
+        f"{labelled.sum()} labelled shots keep their label {check.labels_kept_pct:.0f}% "
+        f"of replays, typical shots stay typical {check.typical_kept_pct:.0f}%"
     )
     return check
 
@@ -230,7 +259,7 @@ def observed_only(cleaned: list[CleanShot], settings: Settings) -> FitComparison
     return result
 
 
-def leave_one_out(cleaned: list[CleanShot], settings: Settings) -> FitComparison:
+def leave_one_out(cleaned: list[CleanShot], settings: Settings) -> LeaveOneOut:
     """Does a shot's score depend on that shot being in the fit?
 
     Each usable shot is scored with "usual" fitted on all the others, and compared
@@ -242,7 +271,8 @@ def leave_one_out(cleaned: list[CleanShot], settings: Settings) -> FitComparison
         settings: Application settings; uses the coverage tracking error.
 
     Returns:
-        Agreement between normal and left-out scores over all usable shots.
+        Agreement between normal and left-out scores over all usable shots, and
+        the leave-one-out R² of "usual".
     """
     distance, angle, open_pct, _ = _usable_open(cleaned, settings)
     _, usual, _ = fit_usual(distance, angle, open_pct)
@@ -260,15 +290,58 @@ def leave_one_out(cleaned: list[CleanShot], settings: Settings) -> FitComparison
         c.shot.metadata.shot_number for c in cleaned if c.events.release != "unreliable"
     ]
     worst = int(change.argmax())
-    result = FitComparison(
+    spread = ((open_pct - open_pct.mean()) ** 2).sum()
+    result = LeaveOneOut(
         shots=len(open_pct),
         r=float(np.corrcoef(normal, left_out)[0, 1]),
         max_change_pts=float(change.max()),
+        r_squared=float(1 - (left_out**2).sum() / spread),
     )
     logger.info(
         f"Leave one out ({result.shots} shots): r = {result.r:.3f}, largest change "
         f"{result.max_change_pts:.1f} pts at {names[worst]} "
-        f"({normal[worst]:+.1f} -> {left_out[worst]:+.1f})"
+        f"({normal[worst]:+.1f} -> {left_out[worst]:+.1f}); R² {result.r_squared:.2f}"
+    )
+    return result
+
+
+def pose_offset(
+    cleaned: list[CleanShot], settings: Settings, frames: int = 5
+) -> PoseShift:
+    """Does the joints' pre-smoothing leak the post-release pose into the score?
+
+    The organisers smooth the joints over 11 frames; if that window is centred,
+    the release pose blends in up to 5 frames (0.08 s) after release. Scoring the
+    pose `frames` before release, where the window ends at release, bounds that
+    effect. It's an upper bound: the real pose also changes over those frames.
+
+    Args:
+        cleaned: Cleaned shots with their events, from `clean_shots`.
+        settings: Application settings; uses the coverage tracking error.
+        frames: How many frames before release to take the pose.
+
+    Returns:
+        Agreement between the normal and the earlier-pose scores.
+    """
+    distance, angle, open_pct, _ = _usable_open(cleaned, settings)
+    _, _, early_pct, _ = _usable_open(cleaned, settings, frames_before=frames)
+    normal = open_pct - fit_usual(distance, angle, open_pct)[1]
+    early = early_pct - fit_usual(distance, angle, early_pct)[1]
+
+    change = np.abs(early - normal)
+    labelled = _label(normal) != 0
+    result = PoseShift(
+        frames=frames,
+        r=float(np.corrcoef(normal, early)[0, 1]),
+        median_change_pts=float(np.median(change)),
+        max_change_pts=float(change.max()),
+        labelled=int(labelled.sum()),
+        labels_kept=int((_label(early) == _label(normal))[labelled].sum()),
+    )
+    logger.info(
+        f"Pose {frames} frames before release: r = {result.r:.3f}, median change "
+        f"{result.median_change_pts:.1f} pts, largest {result.max_change_pts:.1f}; "
+        f"{result.labels_kept} of {result.labelled} labelled shots keep their label"
     )
     return result
 
@@ -437,17 +510,29 @@ def _trend(number: _Array, values: _Array) -> float:
     return float(np.corrcoef(_rank(number[keep]), _rank(values[keep]))[0, 1])
 
 
+def _label(scores: _Array) -> npt.NDArray[np.int_]:
+    """+1 gave away net, -1 tight, 0 typical."""
+    return np.where(
+        scores >= _CLEAR_SCORE_PTS, 1, np.where(scores <= -_CLEAR_SCORE_PTS, -1, 0)
+    )
+
+
 def _usable_open(
-    cleaned: list[CleanShot], settings: Settings
+    cleaned: list[CleanShot], settings: Settings, frames_before: int = 0
 ) -> tuple[_Array, _Array, _Array, npt.NDArray[np.bool_]]:
-    """Distance, angle, open net and "release observed" for every usable shot."""
+    """Distance, angle, open net and "release observed" for every usable shot.
+
+    Open net uses the pose `frames_before` frames before release (0: at release).
+    """
     usable = [c for c in cleaned if c.events.release != "unreliable"]
     distance, angle = np.array([_position(c.events.release_xyz) for c in usable]).T
     open_pct = np.array([
         100
         - pct_covered(
             np.array(c.events.release_xyz),
-            c.shot.joints[int(np.searchsorted(c.shot.time_s, c.events.release_s))],
+            c.shot.joints[
+                int(np.searchsorted(c.shot.time_s, c.events.release_s)) - frames_before
+            ],
             settings,
         )
         for c in usable
